@@ -1,0 +1,68 @@
+#cloud-config
+preserve_hostname: true
+manage_etc_hosts: true
+ssh_pwauth: true
+users:
+  - name: ubuntu
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    groups: [adm, sudo]
+    lock_passwd: false
+    ssh_authorized_keys: {{ ssh_keys | default([]) | to_json }}
+    ssh_import_id: {{ ssh_import | default([]) | to_json }}
+chpasswd:
+  expire: false
+  users: [{name: ubuntu, password: {{ lookup('ansible.builtin.env', 'VM_PASSWORD') | to_json }}, type: text}]
+package_update: true
+packages: [qemu-guest-agent, ansible-core, git, curl, ca-certificates, jq]
+write_files:
+  # Keeps the VM's own ID right after a clone or restore, on every boot
+  - path: /usr/local/sbin/hypercore-vm-uuid
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      mkdir -p /etc/hypercore
+      dmidecode -s system-uuid | tr -d ' \n' > /etc/hypercore/vm-uuid
+      chmod 644 /etc/hypercore/vm-uuid
+  - path: /etc/systemd/system/hypercore-vm-uuid.service
+    content: |
+      [Unit]
+      Description=Stamp /etc/hypercore/vm-uuid from SMBIOS
+      DefaultDependencies=no
+      After=local-fs.target
+      Before=sysinit.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/hypercore-vm-uuid
+      [Install]
+      WantedBy=sysinit.target
+  - path: /etc/systemd/system/ansible-pull.service
+    content: |
+      [Unit]
+      Description=Apply this VM's playbook from Git
+      Wants=network-online.target
+      After=network-online.target
+      [Service]
+      Type=oneshot
+      Environment=HOME=/root
+      ExecStart=/usr/bin/ansible-pull -U {{ pull.repo }} -C {{ pull.branch }} -d /var/lib/ansible-pull -i localhost, {{ pull.playbook }}
+  - path: /etc/systemd/system/ansible-pull.timer
+    content: |
+      [Unit]
+      Description=Run ansible-pull every {{ pull.minutes }} minutes
+      [Timer]
+      OnBootSec=1min
+      OnUnitActiveSec={{ pull.minutes }}min
+      RandomizedDelaySec=30
+      [Install]
+      WantedBy=timers.target
+bootcmd:
+  - mkdir -p /etc/hypercore
+  - dmidecode -s system-uuid | tr -d ' \n' > /etc/hypercore/vm-uuid
+  - chmod 644 /etc/hypercore/vm-uuid
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable hypercore-vm-uuid.service
+  - systemctl enable --now qemu-guest-agent
+  - systemctl enable --now ansible-pull.timer
+  - systemctl start --no-block ansible-pull.service

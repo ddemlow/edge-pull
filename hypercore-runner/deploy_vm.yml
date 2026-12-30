@@ -1,0 +1,158 @@
+# Make sure one runner VM exists on a HyperCore cluster. The VM then manages itself with ansible-pull (runner.yml).
+# Holds no addresses or logins. Give it a variables file (see README.md) and these environment variables:
+#   SC_USERNAME, SC_PASSWORD   a HyperCore account: Read, VM Create/Edit, VM Power Controls, Media Management
+#   VM_PASSWORD                console password for the VM's user
+# Safe to run on a schedule: a finished VM is never changed, restarted or deleted.
+- name: Find the cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    login: {url_username: "{{ lookup('ansible.builtin.env', 'SC_USERNAME') }}", url_password: "{{ lookup('ansible.builtin.env', 'SC_PASSWORD') }}"}
+  tasks:
+    - name: Stop if a value is blank
+      ansible.builtin.assert:
+        that:
+          - hc_nodes | map('trim') | select | length == hc_nodes | length
+          - vm_name | trim | length > 0
+          - vm_name is match('^[a-z0-9][a-z0-9-]*[a-z0-9]$')
+          - lookup('ansible.builtin.env', 'VM_PASSWORD') | length > 0
+        fail_msg: a value is blank or the VM name is not usable; nothing was changed
+        quiet: true
+    - name: Ask each node, with the login
+      ansible.builtin.uri:
+        url: "https://{{ item }}/rest/v1/Node"
+        url_username: "{{ login.url_username }}"
+        url_password: "{{ login.url_password }}"
+        force_basic_auth: true
+        validate_certs: false
+        timeout: 15
+      loop: "{{ hc_nodes }}"
+      register: tried
+      failed_when: false
+      no_log: true
+    - name: Use the first that answered
+      ansible.builtin.set_fact:
+        node: "{{ (answers | first).item if answers else '' }}"
+        members: "{{ (answers | first).json | map(attribute='lanIP') | sort if answers else [] }}"
+      vars: {answers: "{{ tried.results | selectattr('status', 'equalto', 200) | list }}"}
+    - name: Stop if none did, or if it is a different cluster
+      ansible.builtin.assert:
+        that: [node != '', members == hc_nodes | map('trim') | sort]
+        fail_msg: "no node accepted the login, or hc_nodes does not match the cluster's members ({{ members | join(', ') }}); nothing was changed"
+        quiet: true
+
+- name: Runner VM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment: {SC_HOST: "https://{{ node }}", SC_TIMEOUT: "900"}
+  vars:
+    image_file: "{{ image.name }}.qcow2"
+    marker: hc-created   # label written last, so a half-finished VM is recognised and completed
+  tasks:
+    - name: Look for the VM
+      scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirDomain}
+      register: vms
+    - name: Is it there, and finished?
+      ansible.builtin.set_fact:
+        vm: "{{ vms.record | selectattr('name', 'equalto', vm_name) | first | default({}) }}"
+        template: "{{ vms.record | selectattr('name', 'equalto', image.name) | first | default({}) }}"
+    - name: Nothing to do
+      ansible.builtin.debug: {msg: "{{ vm_name }} exists and is {{ vm.state }}; left alone"}
+      when: vm | length > 0 and marker in vm.labels | default({}, true)
+
+    - name: Build what is missing
+      when: vm | length == 0 or marker not in vm.labels | default({}, true)
+      block:
+        - name: Image, as a library disk
+          when: template | length == 0 or template.blockDevs | selectattr('type', 'equalto', 'VIRTIO_DISK') | length == 0
+          block:
+            - name: Look for the image
+              scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirtualDisk}
+              register: disks
+            - name: Remove an upload that died part way
+              scale_computing.hypercore.api: {action: delete, endpoint: "/rest/v1/VirtualDisk/{{ item.uuid }}"}
+              loop: "{{ disks.record | selectattr('name', 'in', ['uploading-' ~ image_file, 'converting-' ~ image_file]) }}"
+              loop_control: {label: "{{ item.name }}"}
+            - name: Fetch and upload it
+              when: image_file not in disks.record | map(attribute='name')
+              block:
+                - name: Download, and check it against the publisher's checksum
+                  ansible.builtin.get_url: {url: "{{ image.url }}", checksum: "sha256:{{ image.sha256sums }}", dest: "/tmp/{{ image.url | basename }}", mode: "0600", timeout: 60}
+                - name: Upload
+                  scale_computing.hypercore.virtual_disk: {name: "{{ image_file }}", source: "/tmp/{{ image.url | basename }}", state: present}
+            - name: Wait until HyperCore has finished converting it
+              scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirtualDisk}
+              register: disks
+              until: image_file in disks.record | map(attribute='name')
+              retries: 60
+              delay: 10
+            - name: Template VM (no CPUs, so it cannot be started by mistake)
+              when: template | length == 0
+              scale_computing.hypercore.vm:
+                vm_name: "{{ image.name }}"
+                description: "Template. {{ image.url }}"
+                state: present
+                tags: [template]
+                memory: "{{ '1 GB' | human_to_bytes }}"
+                vcpu: 0
+                power_state: stop
+                disks: [{type: nvram, disk_slot: -1}]
+                nics: [{type: virtio, vlan: "{{ vm_vlan }}"}]
+                operating_system: os_other
+                machine_type: UEFI
+            - name: Attach the image to the template
+              scale_computing.hypercore.virtual_disk_attach:
+                name: "{{ image_file }}"
+                vm_name: "{{ image.name }}"
+                disk: {type: virtio_disk, disk_slot: 0}
+            - name: Template boots from it
+              scale_computing.hypercore.vm_boot_devices: {vm_name: "{{ image.name }}", items: [{type: virtio_disk, disk_slot: 0}], state: set}
+
+        - name: Clone the template
+          when: vm | length == 0
+          scale_computing.hypercore.vm_clone:
+            vm_name: "{{ vm_name }}"
+            source_vm_name: "{{ image.name }}"
+            cloud_init:
+              meta_data: "{{ {'instance-id': vm_name ~ '-1', 'local-hostname': vm_name} | to_nice_yaml }}"
+              user_data: "{{ lookup('ansible.builtin.template', 'user-data.yml.j2') }}"
+          no_log: true
+        - name: Disk size
+          scale_computing.hypercore.vm_disk: {vm_name: "{{ vm_name }}", items: [{type: virtio_disk, disk_slot: 0, size: "{{ vm_disk | human_to_bytes }}"}], state: present}
+        - name: Boot from the system disk
+          scale_computing.hypercore.vm_boot_devices: {vm_name: "{{ vm_name }}", items: [{type: virtio_disk, disk_slot: 0}], state: set}
+        - name: CPU, memory, and start
+          scale_computing.hypercore.vm_params:
+            vm_name: "{{ vm_name }}"
+            description: "Runs ansible-pull from {{ pull.repo }}"
+            tags: "{{ vm_tags }}"
+            vcpu: "{{ vm_vcpu }}"
+            memory: "{{ vm_memory | human_to_bytes }}"
+            power_state: start
+        - name: Read both VMs back
+          scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirDomain}
+          register: vms
+        - name: Label them, the VM last
+          scale_computing.hypercore.api:
+            action: patch
+            endpoint: "/rest/v1/VirDomain/{{ item.uuid }}"
+            data:
+              labels: >-
+                {%- set out = dict(item.labels | default({}, true)) -%}
+                {%- for k, v in (vm_labels | combine({'hc-purpose': 'template for ' ~ vm_name} if item.name == image.name else {marker: now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ')})).items() -%}
+                {%- set _ = out.update({k: {'value': v | string | b64encode}}) -%}{%- endfor -%}
+                {{ out }}
+          loop: "{{ (vms.record | selectattr('name', 'equalto', image.name) | list) + (vms.record | selectattr('name', 'equalto', vm_name) | list) }}"
+          loop_control: {label: "{{ item.name }}"}
+        - name: Done
+          ansible.builtin.debug: {msg: "{{ vm_name }} created and started"}
+
+    - name: Current state
+      scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirDomain}
+      register: vms
+    - name: One line for a dashboard
+      ansible.builtin.debug:
+        msg: "DASHBOARD {{ vm.name }} {{ vm.state }} {{ (vm.netDevs | map(attribute='ipv4Addresses') | flatten | first) | default('-', true) }}"
+      vars: {vm: "{{ vms.record | selectattr('name', 'equalto', vm_name) | first }}"}

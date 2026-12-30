@@ -1,0 +1,20 @@
+# What the runner VM does to itself. ansible-pull runs this on a schedule inside the VM.
+- name: Runner VM
+  hosts: localhost
+  connection: local
+  become: true
+  tasks:
+    - name: Web server for the status page
+      ansible.builtin.apt: {name: nginx-light, state: present, update_cache: true, cache_valid_time: 86400}
+    - name: Which commit is this?
+      ansible.builtin.command: git -C {{ playbook_dir }} rev-parse --short HEAD
+      register: commit
+      changed_when: false
+    - name: Status page
+      ansible.builtin.copy:
+        dest: /var/www/html/index.html
+        mode: "0644"
+        content: |
+          <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{{ ansible_facts.hostname }}</title></head>
+          <body style="font:16px system-ui;margin:2rem"><h1>{{ ansible_facts.hostname }}</h1>
+          <p>This VM manages itself from Git with ansible-pull. Applied commit: <b>{{ commit.stdout }}</b></p></body></html>
