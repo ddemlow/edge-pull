@@ -154,5 +154,5 @@
       register: vms
     - name: One line for a dashboard
       ansible.builtin.debug:
-        msg: "DASHBOARD {{ vm.name }} {{ vm.state }} {{ (vm.netDevs | map(attribute='ipv4Addresses') | flatten | first) | default('-', true) }}"
-      vars: {vm: "{{ vms.record | selectattr('name', 'equalto', vm_name) | first }}"}
+        msg: "DASHBOARD {{ seen.name }} {{ seen.state }} {{ (seen.netDevs | map(attribute='ipv4Addresses') | flatten | first) | default('-', true) }}"
+      vars: {seen: "{{ vms.record | selectattr('name', 'equalto', vm_name) | first }}"}
