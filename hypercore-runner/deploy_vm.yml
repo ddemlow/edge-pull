@@ -71,12 +71,18 @@
             - name: Look for the image
               scale_computing.hypercore.api: {action: get, endpoint: /rest/v1/VirtualDisk}
               register: disks
+            - name: Wait for the library, if someone else loads the image
+              when: image.url is not defined and image_file not in disks.record | map(attribute='name')
+              block:
+                - ansible.builtin.debug: {msg: "DASHBOARD {{ vm_name }} WAITING -"}
+                - ansible.builtin.meta: end_play
             - name: Remove an upload that died part way
+              when: image.url is defined
               scale_computing.hypercore.api: {action: delete, endpoint: "/rest/v1/VirtualDisk/{{ item.uuid }}"}
               loop: "{{ disks.record | selectattr('name', 'in', ['uploading-' ~ image_file, 'converting-' ~ image_file]) }}"
               loop_control: {label: "{{ item.name }}"}
             - name: Fetch and upload it
-              when: image_file not in disks.record | map(attribute='name')
+              when: image.url is defined and image_file not in disks.record | map(attribute='name')
               block:
                 - name: Download, and check it against the publisher's checksum
                   ansible.builtin.get_url: {url: "{{ image.url }}", checksum: "sha256:{{ image.sha256sums }}", dest: "/tmp/{{ image.url | basename }}", mode: "0600", timeout: 60}
@@ -92,7 +98,7 @@
               when: template | length == 0
               scale_computing.hypercore.vm:
                 vm_name: "{{ image.name }}"
-                description: "Template. {{ image.url }}"
+                description: "Template. {{ image.url | default(image_file) }}"
                 state: present
                 tags: [template]
                 memory: "{{ '1 GB' | human_to_bytes }}"
